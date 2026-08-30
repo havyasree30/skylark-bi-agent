@@ -1,11 +1,23 @@
-"""Temporary Streamlit entrypoint for monday.com connection testing."""
-
 from __future__ import annotations
 
 import streamlit as st
 
-from data_engine import prepare_dataframe, quality_report
-from monday_client import BoardItem, BoardMeta, MondayAPIError, MondayClient
+from app.data_engine import (
+    prepare_dataframe,
+    quality_report,
+    find_col,
+    pipeline_metrics,
+    work_order_metrics,
+    operational_risk_metrics,
+    cross_board_metrics,
+)
+
+from app.monday_client import (
+    BoardItem,
+    BoardMeta,
+    MondayAPIError,
+    MondayClient,
+)
 
 CACHE_TTL_SECONDS = 300
 
@@ -126,5 +138,24 @@ def main() -> None:
     _show_quality_details("Deals normalized columns", deals_quality)
     _show_quality_details("Work Orders normalized columns", work_orders_quality)
 
+    st.divider()
+    st.header("BI Engine Validation")
+
+    deal_metrics = pipeline_metrics(deals_df)
+    work_metrics = work_order_metrics(work_orders_df)
+    risk_metrics = operational_risk_metrics(work_orders_df)
+    cross_metrics = cross_board_metrics(deals_df, work_orders_df)
+
+    st.subheader("Deals")
+    st.json(deal_metrics)
+
+    st.subheader("Work Orders")
+    st.json(work_metrics)
+
+    st.subheader("Operational Risks")
+    st.json(risk_metrics)
+
+    st.subheader("Cross Board")
+    st.json(cross_metrics)
 
 main()

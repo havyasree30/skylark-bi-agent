@@ -10,6 +10,7 @@ import json
 import re
 from difflib import SequenceMatcher
 from typing import Any, Iterable
+from datetime import datetime
 
 import pandas as pd
 
@@ -473,3 +474,923 @@ def _tokens(name: Any) -> set[str]:
     if not key:
         return set()
     return {part for part in key.split("_") if part}
+
+# ============================================================
+# Deterministic Business Intelligence Engine
+# ============================================================
+
+DEAD_DEAL_STATUSES = (
+    "lost",
+    "dead",
+    "cancelled",
+    "canceled",
+    "rejected",
+    "dropped",
+)
+
+WON_DEAL_STATUSES = (
+    "won",
+    "closed won",
+    "closed-won",
+)
+
+COMPLETED_WORK_STATUSES = (
+    "completed",
+    "complete",
+    "done",
+    "closed",
+)
+
+NOT_STARTED_WORK_STATUSES = (
+    "not started",
+    "not-started",
+    "yet to start",
+    "pending start",
+)
+
+
+def _series_text(series: pd.Series) -> pd.Series:
+    """Return a lower-case text Series suitable for status matching."""
+    return series.fillna("").astype(str).str.strip().str.lower()
+
+
+def _contains_any(series: pd.Series, terms: Iterable[str]) -> pd.Series:
+    """Case-insensitive substring matching for a collection of terms."""
+    text = _series_text(series)
+
+    pattern = "|".join(
+        re.escape(term.lower())
+        for term in terms
+        if term
+    )
+
+    if not pattern:
+        return pd.Series(False, index=series.index)
+
+    return text.str.contains(pattern, regex=True, na=False)
+
+
+def _numeric_series(series: pd.Series) -> pd.Series:
+    """Parse a messy monday.com numeric column without imputing missing values."""
+    return series.map(parse_number).astype(float)
+
+
+def _date_series(series: pd.Series) -> pd.Series:
+    """Parse a monday.com date column into pandas timestamps."""
+    return series.map(parse_date)
+
+
+def _safe_sum(series: pd.Series) -> float:
+    values = series.dropna()
+    if values.empty:
+        return 0.0
+    return float(values.sum())
+
+
+def _safe_mean(series: pd.Series) -> float | None:
+    values = series.dropna()
+    if values.empty:
+        return None
+    return float(values.mean())
+
+
+def _safe_median(series: pd.Series) -> float | None:
+    values = series.dropna()
+    if values.empty:
+        return None
+    return float(values.median())
+
+
+def _safe_max(series: pd.Series) -> float | None:
+    values = series.dropna()
+    if values.empty:
+        return None
+    return float(values.max())
+
+
+def _filter_sector(
+    df: pd.DataFrame,
+    sector: str | None,
+    aliases: Iterable[str],
+) -> tuple[pd.DataFrame, str | None]:
+    """Apply a case-insensitive sector filter when requested."""
+    if not sector:
+        return df.copy(), None
+
+    sector_col = find_col(df, aliases)
+
+    if sector_col is None:
+        return df.iloc[0:0].copy(), (
+            f"Sector filter '{sector}' was requested, but no sector "
+            "column could be identified."
+        )
+
+    mask = (
+        df[sector_col]
+        .fillna("")
+        .astype(str)
+        .str.contains(str(sector), case=False, regex=False, na=False)
+    )
+
+    return df.loc[mask].copy(), None
+
+
+def _current_quarter_bounds(
+    now: pd.Timestamp | None = None,
+) -> tuple[pd.Timestamp, pd.Timestamp]:
+    now = now or pd.Timestamp.now()
+
+    quarter_start_month = ((now.month - 1) // 3) * 3 + 1
+
+    start = pd.Timestamp(
+        year=now.year,
+        month=quarter_start_month,
+        day=1,
+    )
+
+    end = start + pd.offsets.QuarterEnd(startingMonth=3)
+
+    return start.normalize(), pd.Timestamp(end).normalize()
+
+
+def _apply_deal_timeframe(
+    df: pd.DataFrame,
+    timeframe: str | None,
+) -> tuple[pd.DataFrame, str | None]:
+    """Filter deals by expected close date, with actual close as fallback."""
+    if timeframe is None:
+        return df.copy(), None
+
+    timeframe_key = str(timeframe).strip().lower()
+
+    if timeframe_key in {"", "all", "all_time", "all time"}:
+        return df.copy(), None
+
+    expected_col = find_col(
+        df,
+        [
+            "tentative_close_date",
+            "expected_close_date",
+            "probable_close_date",
+            "estimated_close_date",
+        ],
+    )
+
+    actual_col = find_col(
+        df,
+        [
+            "close_date_a",
+            "close_date",
+            "actual_close_date",
+            "closure_date",
+        ],
+    )
+
+    if expected_col is None and actual_col is None:
+        return df.copy(), (
+            f"Timeframe '{timeframe}' could not be applied because "
+            "no close-date column was identified."
+        )
+
+    dates = pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns]")
+
+    if expected_col is not None:
+        dates = _date_series(df[expected_col])
+
+    if actual_col is not None:
+        actual_dates = _date_series(df[actual_col])
+        dates = dates.fillna(actual_dates)
+
+    now = pd.Timestamp.now().normalize()
+
+    if timeframe_key in {
+        "current_quarter",
+        "current quarter",
+        "this_quarter",
+        "this quarter",
+    }:
+        start, end = _current_quarter_bounds(now)
+
+    elif timeframe_key in {
+        "this_year",
+        "this year",
+        "current_year",
+        "current year",
+    }:
+        start = pd.Timestamp(year=now.year, month=1, day=1)
+        end = pd.Timestamp(year=now.year, month=12, day=31)
+
+    else:
+        return df.copy(), (
+            f"Unsupported timeframe '{timeframe}'. "
+            "Supported values are all, current_quarter, and this_year."
+        )
+
+    mask = dates.between(start, end, inclusive="both")
+
+    return df.loc[mask].copy(), None
+
+
+def _probability_value(value: Any) -> float | None:
+    """Convert numeric or High/Medium/Low probability into 0..1."""
+    text = clean_text(value)
+
+    if text is None:
+        return None
+
+    lowered = text.lower().strip()
+
+    assumptions = {
+        "high": 0.75,
+        "medium": 0.50,
+        "med": 0.50,
+        "low": 0.25,
+    }
+
+    if lowered in assumptions:
+        return assumptions[lowered]
+
+    number = parse_number(text)
+
+    if number is None:
+        return None
+
+    if 0 <= number <= 1:
+        return float(number)
+
+    if 1 < number <= 100:
+        return float(number / 100)
+
+    return None
+
+
+def pipeline_metrics(df: pd.DataFrame, sector: str | None = None, timeframe: str | None = None,) -> dict[str, Any]:
+    """Calculate deterministic pipeline KPIs from the Deals board."""
+    caveats: list[str] = []
+
+    if df is None:
+        df = pd.DataFrame()
+
+    working = df.copy()
+
+    working, sector_caveat = _filter_sector(
+        working,
+        sector,
+        [
+            "sector_service",
+            "sector/service",
+            "sector",
+            "industry",
+        ],
+    )
+
+    if sector_caveat:
+        caveats.append(sector_caveat)
+
+    working, timeframe_caveat = _apply_deal_timeframe(
+        working,
+        timeframe,
+    )
+
+    if timeframe_caveat:
+        caveats.append(timeframe_caveat)
+
+    value_col = find_col(
+        working,
+        [
+            "masked_deal_value",
+            "deal_value",
+            "deal_amount",
+            "amount",
+            "value",
+        ],
+    )
+
+    status_col = find_col(
+        working,
+        [
+            "deal_status",
+            "status",
+        ],
+    )
+
+    stage_col = find_col(
+        working,
+        [
+            "deal_stage",
+            "stage",
+            "sales_stage",
+        ],
+    )
+
+    probability_col = find_col(
+        working,
+        [
+            "closure_probability",
+            "close_probability",
+            "probability",
+            "win_probability",
+        ],
+    )
+
+    if status_col is not None:
+        dead_mask = _contains_any(
+            working[status_col],
+            DEAD_DEAL_STATUSES,
+        )
+
+        won_mask = _contains_any(
+            working[status_col],
+            WON_DEAL_STATUSES,
+        )
+    else:
+        dead_mask = pd.Series(False, index=working.index)
+        won_mask = pd.Series(False, index=working.index)
+        caveats.append(
+            "No deal-status column was identified; lost/won separation "
+            "could not be fully verified."
+        )
+
+    # Won deals are reported separately and are not part of active pipeline.
+    active_mask = ~(dead_mask | won_mask)
+
+    active = working.loc[active_mask].copy()
+    won = working.loc[won_mask].copy()
+
+    if value_col is not None:
+        active_values = _numeric_series(active[value_col])
+        won_values = _numeric_series(won[value_col])
+    else:
+        active_values = pd.Series(float("nan"), index=active.index)
+        won_values = pd.Series(float("nan"), index=won.index)
+        caveats.append(
+            "No deal-value column was identified; pipeline value metrics "
+            "are unavailable."
+        )
+
+    deals_with_value = int(active_values.notna().sum())
+    deals_missing_value = int(active_values.isna().sum())
+
+    weighted_pipeline_value: float | None = None
+    deals_with_probability = 0
+    deals_missing_probability = int(len(active))
+
+    if probability_col is not None and value_col is not None:
+        probabilities = active[probability_col].map(_probability_value)
+
+        deals_with_probability = int(probabilities.notna().sum())
+        deals_missing_probability = int(probabilities.isna().sum())
+
+        valid = active_values.notna() & probabilities.notna()
+
+        weighted_pipeline_value = float(
+            (active_values.loc[valid] * probabilities.loc[valid]).sum()
+        )
+
+        if probabilities.notna().any():
+            raw_probability_text = (
+                active.loc[probabilities.notna(), probability_col]
+                .fillna("")
+                .astype(str)
+                .str.strip()
+                .str.lower()
+            )
+
+            if raw_probability_text.isin(
+                ["high", "medium", "med", "low"]
+            ).any():
+                caveats.append(
+                    "Text probabilities use deterministic assumptions: "
+                    "High=75%, Medium=50%, Low=25%."
+                )
+
+        if deals_missing_probability:
+            caveats.append(
+                f"{deals_missing_probability} active deals do not have "
+                "a usable closure probability and are excluded from "
+                "weighted pipeline value."
+            )
+    else:
+        caveats.append(
+            "Weighted pipeline could not be fully calculated because "
+            "deal value or closure probability was unavailable."
+        )
+
+    if deals_missing_value:
+        caveats.append(
+            f"{deals_missing_value} active deals have no usable deal "
+            "value; no value was imputed for them."
+        )
+
+    stage_breakdown: dict[str, int] = {}
+
+    if stage_col is not None:
+        stages = (
+            active[stage_col]
+            .fillna("Missing")
+            .astype(str)
+            .str.strip()
+            .replace("", "Missing")
+        )
+
+        stage_breakdown = {
+            str(k): int(v)
+            for k, v in stages.value_counts().items()
+        }
+
+    sector_col = find_col(
+        active,
+        [
+            "sector_service",
+            "sector/service",
+            "sector",
+            "industry",
+        ],
+    )
+
+    sector_breakdown: dict[str, int] = {}
+
+    if sector_col is not None:
+        sectors = (
+            active[sector_col]
+            .fillna("Missing")
+            .astype(str)
+            .str.strip()
+            .replace("", "Missing")
+        )
+
+        sector_breakdown = {
+            str(k): int(v)
+            for k, v in sectors.value_counts().items()
+        }
+
+    return {
+        "active_deal_count": int(len(active)),
+        "deals_with_value": deals_with_value,
+        "deals_missing_value": deals_missing_value,
+        "total_pipeline_value": _safe_sum(active_values),
+        "average_deal_value": _safe_mean(active_values),
+        "median_deal_value": _safe_median(active_values),
+        "largest_deal_value": _safe_max(active_values),
+        "weighted_pipeline_value": weighted_pipeline_value,
+        "deals_with_probability": deals_with_probability,
+        "deals_missing_probability": deals_missing_probability,
+        "won_deal_count": int(len(won)),
+        "won_deal_value": _safe_sum(won_values),
+        "stage_breakdown": stage_breakdown,
+        "sector_breakdown": sector_breakdown,
+        "caveats": caveats,
+    }
+
+
+def work_order_metrics(
+    df: pd.DataFrame,
+    sector: str | None = None,
+) -> dict[str, Any]:
+    """Calculate deterministic operational and financial Work Order KPIs."""
+    caveats: list[str] = []
+
+    if df is None:
+        df = pd.DataFrame()
+
+    working, sector_caveat = _filter_sector(
+        df,
+        sector,
+        [
+            "sector",
+            "sector_service",
+            "industry",
+        ],
+    )
+
+    if sector_caveat:
+        caveats.append(sector_caveat)
+
+    amount_col = find_col(
+        working,
+        [
+            "amount",
+            "work_order_value",
+            "order_value",
+            "po_value",
+        ],
+    )
+
+    status_col = find_col(
+        working,
+        [
+            "execution_status",
+            "work_status",
+            "status",
+        ],
+    )
+
+    billed_col = find_col(
+        working,
+        [
+            "billed_value",
+            "billed_amount",
+            "billing_value",
+        ],
+    )
+
+    collected_col = find_col(
+        working,
+        [
+            "collected_amount",
+            "collected_value",
+            "collection_amount",
+        ],
+    )
+
+    receivable_col = find_col(
+        working,
+        [
+            "amount_receivable",
+            "receivable_amount",
+            "receivable_value",
+            "outstanding_receivable",
+        ],
+    )
+
+    if amount_col is not None:
+        amounts = _numeric_series(working[amount_col])
+    else:
+        amounts = pd.Series(float("nan"), index=working.index)
+        caveats.append(
+            "No work-order amount column was identified."
+        )
+
+    if status_col is not None:
+        completed_mask = _contains_any(
+            working[status_col],
+            COMPLETED_WORK_STATUSES,
+        )
+
+        not_started_mask = _contains_any(
+            working[status_col],
+            NOT_STARTED_WORK_STATUSES,
+        )
+
+        active_mask = ~(completed_mask | not_started_mask)
+
+        statuses = (
+            working[status_col]
+            .fillna("Missing")
+            .astype(str)
+            .str.strip()
+            .replace("", "Missing")
+        )
+
+        execution_status_breakdown = {
+            str(k): int(v)
+            for k, v in statuses.value_counts().items()
+        }
+    else:
+        completed_mask = pd.Series(False, index=working.index)
+        not_started_mask = pd.Series(False, index=working.index)
+        active_mask = pd.Series(False, index=working.index)
+        execution_status_breakdown = {}
+
+        caveats.append(
+            "No execution-status column was identified; operational "
+            "status counts are unavailable."
+        )
+
+    billed = (
+        _numeric_series(working[billed_col])
+        if billed_col is not None
+        else pd.Series(float("nan"), index=working.index)
+    )
+
+    collected = (
+        _numeric_series(working[collected_col])
+        if collected_col is not None
+        else pd.Series(float("nan"), index=working.index)
+    )
+
+    receivable = (
+        _numeric_series(working[receivable_col])
+        if receivable_col is not None
+        else pd.Series(float("nan"), index=working.index)
+    )
+
+    if billed_col is None:
+        caveats.append("Billed value column was not identified.")
+
+    if collected_col is None:
+        caveats.append("Collected amount column was not identified.")
+
+    if receivable_col is None:
+        caveats.append("Amount receivable column was not identified.")
+
+    unbilled_value: float | None = None
+
+    if amount_col is not None and billed_col is not None:
+        # Only calculate where both source values are known.
+        valid = amounts.notna() & billed.notna()
+
+        if valid.any():
+            unbilled_value = float(
+                (amounts.loc[valid] - billed.loc[valid])
+                .clip(lower=0)
+                .sum()
+            )
+
+        missing_pair_count = int((~valid).sum())
+
+        if missing_pair_count:
+            caveats.append(
+                f"Unbilled value excludes {missing_pair_count} work "
+                "orders where amount or billed value is missing."
+            )
+
+    return {
+        "total_work_orders": int(len(working)),
+        "work_orders_with_value": int(amounts.notna().sum()),
+        "work_orders_missing_value": int(amounts.isna().sum()),
+        "total_work_order_value": _safe_sum(amounts),
+        "average_work_order_value": _safe_mean(amounts),
+        "active_work_orders": int(active_mask.sum()),
+        "completed_work_orders": int(completed_mask.sum()),
+        "not_started_work_orders": int(not_started_mask.sum()),
+        "billed_value": _safe_sum(billed),
+        "collected_value": _safe_sum(collected),
+        "receivable_value": _safe_sum(receivable),
+        "unbilled_value": unbilled_value,
+        "execution_status_breakdown": execution_status_breakdown,
+        "caveats": caveats,
+    }
+
+
+def operational_risk_metrics(
+    df: pd.DataFrame,
+) -> dict[str, Any]:
+    """Identify deterministic operational-risk signals in Work Orders."""
+    caveats: list[str] = []
+
+    if df is None:
+        df = pd.DataFrame()
+
+    working = df.copy()
+
+    status_col = find_col(
+        working,
+        [
+            "execution_status",
+            "work_status",
+            "status",
+        ],
+    )
+
+    end_date_col = find_col(
+        working,
+        [
+            "probable_end_date",
+            "expected_end_date",
+            "estimated_end_date",
+            "end_date",
+        ],
+    )
+
+    amount_col = find_col(
+        working,
+        [
+            "amount",
+            "work_order_value",
+            "order_value",
+            "po_value",
+        ],
+    )
+
+    receivable_col = find_col(
+        working,
+        [
+            "amount_receivable",
+            "receivable_amount",
+            "receivable_value",
+            "outstanding_receivable",
+        ],
+    )
+
+    if status_col is not None:
+        completed_mask = _contains_any(
+            working[status_col],
+            COMPLETED_WORK_STATUSES,
+        )
+
+        not_started_mask = _contains_any(
+            working[status_col],
+            NOT_STARTED_WORK_STATUSES,
+        )
+
+        incomplete_mask = ~completed_mask
+    else:
+        completed_mask = pd.Series(False, index=working.index)
+        not_started_mask = pd.Series(False, index=working.index)
+        incomplete_mask = pd.Series(False, index=working.index)
+
+        caveats.append(
+            "Execution status was not identified, so incomplete and "
+            "overdue classifications may be unavailable."
+        )
+
+    overdue_mask = pd.Series(False, index=working.index)
+    missing_expected_end_date = int(len(working))
+
+    if end_date_col is not None:
+        end_dates = _date_series(working[end_date_col])
+
+        missing_expected_end_date = int(end_dates.isna().sum())
+
+        overdue_mask = (
+            end_dates.notna()
+            & (end_dates < pd.Timestamp.now().normalize())
+            & incomplete_mask
+        )
+    else:
+        caveats.append(
+            "Expected/probable end date was not identified; overdue "
+            "work orders cannot be calculated."
+        )
+
+    if receivable_col is not None:
+        receivable = _numeric_series(working[receivable_col])
+        outstanding_mask = receivable.fillna(0) > 0
+    else:
+        receivable = pd.Series(float("nan"), index=working.index)
+        outstanding_mask = pd.Series(False, index=working.index)
+
+        caveats.append(
+            "Receivable column was not identified; outstanding "
+            "receivable risk is unavailable."
+        )
+
+    if amount_col is not None:
+        amounts = _numeric_series(working[amount_col])
+
+        known_amounts = amounts.dropna()
+
+        if not known_amounts.empty:
+            high_value_threshold = float(
+                known_amounts.quantile(0.75)
+            )
+
+            high_value_incomplete_mask = (
+                incomplete_mask
+                & amounts.notna()
+                & (amounts >= high_value_threshold)
+            )
+        else:
+            high_value_threshold = None
+            high_value_incomplete_mask = pd.Series(
+                False,
+                index=working.index,
+            )
+    else:
+        high_value_threshold = None
+        high_value_incomplete_mask = pd.Series(
+            False,
+            index=working.index,
+        )
+
+        caveats.append(
+            "Work-order amount was not identified; high-value "
+            "incomplete work orders cannot be calculated."
+        )
+
+    return {
+        "total_work_orders": int(len(working)),
+        "incomplete_work_order_count": int(incomplete_mask.sum()),
+        "not_started_work_order_count": int(not_started_mask.sum()),
+        "overdue_work_order_count": int(overdue_mask.sum()),
+        "missing_expected_end_date_count": missing_expected_end_date,
+        "outstanding_receivable_count": int(outstanding_mask.sum()),
+        "outstanding_receivable_value": _safe_sum(
+            receivable.loc[outstanding_mask]
+        ),
+        "high_value_threshold": high_value_threshold,
+        "high_value_incomplete_count": int(
+            high_value_incomplete_mask.sum()
+        ),
+        "caveats": caveats,
+    }
+
+
+def _normalized_name_set(
+    df: pd.DataFrame,
+    aliases: Iterable[str],
+) -> set[str]:
+    column = find_col(df, aliases)
+
+    if column is None:
+        return set()
+
+    result: set[str] = set()
+
+    for value in df[column]:
+        text = clean_text(value)
+
+        if text is None:
+            continue
+
+        key = normalize_column_name(text)
+
+        if key:
+            result.add(key)
+
+    return result
+
+
+def cross_board_metrics(
+    deals_df: pd.DataFrame,
+    work_orders_df: pd.DataFrame,
+    sector: str | None = None,
+) -> dict[str, Any]:
+    """Combine independently calculated Deals and Work Order KPIs."""
+    deal_metrics = pipeline_metrics(
+        deals_df,
+        sector=sector,
+    )
+
+    work_metrics = work_order_metrics(
+        work_orders_df,
+        sector=sector,
+    )
+
+    filtered_deals, deal_sector_caveat = _filter_sector(
+        deals_df,
+        sector,
+        [
+            "sector_service",
+            "sector/service",
+            "sector",
+            "industry",
+        ],
+    )
+
+    filtered_work_orders, work_sector_caveat = _filter_sector(
+        work_orders_df,
+        sector,
+        [
+            "sector",
+            "sector_service",
+            "industry",
+        ],
+    )
+
+    deal_names = _normalized_name_set(
+        filtered_deals,
+        [
+            "deal_name",
+            "item_name",
+            "name",
+        ],
+    )
+
+    work_order_deal_names = _normalized_name_set(
+        filtered_work_orders,
+        [
+            "deal_name_masked",
+            "deal_name",
+            "item_name",
+        ],
+    )
+
+    matched_names = deal_names & work_order_deal_names
+
+    caveats: list[str] = []
+
+    caveats.extend(deal_metrics.get("caveats", []))
+    caveats.extend(work_metrics.get("caveats", []))
+
+    if deal_sector_caveat:
+        caveats.append(deal_sector_caveat)
+
+    if work_sector_caveat:
+        caveats.append(work_sector_caveat)
+
+    caveats.append(
+        "Cross-board matching uses exact normalized deal names only; "
+        "fuzzy matching is intentionally avoided to prevent false joins."
+    )
+
+    pipeline_value = deal_metrics.get("total_pipeline_value")
+    work_order_value = work_metrics.get("total_work_order_value")
+
+    return {
+        "matched_deal_name_count": int(len(matched_names)),
+        "total_pipeline_value": pipeline_value,
+        "total_work_order_value": work_order_value,
+        "pipeline_value_vs_work_order_value": {
+            "pipeline_value": pipeline_value,
+            "work_order_value": work_order_value,
+        },
+        "active_deals_vs_active_work_orders": {
+            "active_deals": deal_metrics.get("active_deal_count"),
+            "active_work_orders": work_metrics.get("active_work_orders"),
+        },
+        "pipeline": deal_metrics,
+        "work_orders": work_metrics,
+        "caveats": list(dict.fromkeys(caveats)),
+    }
