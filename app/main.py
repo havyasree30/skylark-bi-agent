@@ -158,4 +158,188 @@ def main() -> None:
     st.subheader("Cross Board")
     st.json(cross_metrics)
 
+
+    st.divider()
+    st.header("Ask the BI Agent")
+
+    st.caption(
+        "Ask about pipeline, work orders, operational risks, "
+        "sector performance, or overall business health."
+    )
+
+    if "messages" not in st.session_state:
+        st.session_state.messages = []
+
+    for message in st.session_state.messages:
+        with st.chat_message(message["role"]):
+            st.markdown(message["content"])
+
+    question = st.chat_input(
+        "Example: What does our current pipeline look like?"
+    )
+
+    if question:
+        st.session_state.messages.append(
+            {"role": "user", "content": question}
+        )
+
+        with st.chat_message("user"):
+            st.markdown(question)
+
+        q = question.lower()
+
+        if any(word in q for word in ["pipeline", "deal", "sales"]):
+            answer = f"""
+### Pipeline overview
+
+We currently have **{deal_metrics['active_deal_count']} active deals**,
+representing a total pipeline value of
+**₹{deal_metrics['total_pipeline_value']:,.0f}**.
+
+The probability-weighted pipeline is
+**₹{deal_metrics['weighted_pipeline_value']:,.0f}**.
+
+**{deal_metrics['won_deal_count']} deals have been won**, with a recorded
+won value of **₹{deal_metrics['won_deal_value']:,.0f}**.
+
+The largest active deal is worth
+**₹{deal_metrics['largest_deal_value']:,.0f}**.
+
+#### Data-quality note
+{deal_metrics['deals_missing_value']} active deals do not have a usable
+deal value and {deal_metrics['deals_missing_probability']} do not have a
+usable closure probability.
+"""
+
+        elif any(
+            word in q
+            for word in [
+                "risk",
+                "overdue",
+                "delay",
+                "receivable",
+                "outstanding",
+            ]
+        ):
+            answer = f"""
+### Operational risk overview
+
+There are **{risk_metrics['incomplete_work_order_count']} incomplete work
+orders**, of which **{risk_metrics['overdue_work_order_count']} appear
+overdue** based on their expected end dates.
+
+**{risk_metrics['outstanding_receivable_count']} work orders** have
+outstanding receivables totalling approximately
+**₹{risk_metrics['outstanding_receivable_value']:,.0f}**.
+
+There are also **{risk_metrics['not_started_work_order_count']} work
+orders that have not started**.
+
+#### Data-quality note
+{risk_metrics['missing_expected_end_date_count']} work orders do not have
+a usable expected end date.
+"""
+
+        elif any(
+            word in q
+            for word in ["work order", "work orders", "execution", "project"]
+        ):
+            answer = f"""
+### Work-order overview
+
+There are **{work_metrics['total_work_orders']} work orders** in the
+tracker.
+
+- **Completed:** {work_metrics['completed_work_orders']}
+- **Active:** {work_metrics['active_work_orders']}
+- **Not started:** {work_metrics['not_started_work_orders']}
+
+Recorded outstanding receivables currently total approximately
+**₹{work_metrics['receivable_value']:,.0f}**.
+
+The source board's primary work-order value, billed-value, and
+collected-value fields could not be mapped confidently, so those totals
+are intentionally not inferred.
+"""
+
+        elif any(
+            word in q
+            for word in ["sector", "industry", "railway", "mining", "renewable"]
+        ):
+            sectors = deal_metrics["sector_breakdown"]
+
+            sector_lines = "\n".join(
+                f"- **{name}:** {count} active deals"
+                for name, count in sectors.items()
+            )
+
+            answer = f"""
+### Active pipeline by sector
+
+{sector_lines}
+
+These counts represent active opportunities after excluding deals
+classified as won, lost, cancelled, or otherwise inactive.
+"""
+
+        elif any(
+            phrase in q
+            for phrase in [
+                "summary",
+                "business health",
+                "leadership",
+                "founder",
+                "overall",
+                "update",
+            ]
+        ):
+            answer = f"""
+### Leadership snapshot
+
+**Sales**
+- {deal_metrics['active_deal_count']} active deals
+- ₹{deal_metrics['total_pipeline_value']:,.0f} total pipeline
+- ₹{deal_metrics['weighted_pipeline_value']:,.0f} weighted pipeline
+- {deal_metrics['won_deal_count']} won deals
+
+**Execution**
+- {work_metrics['total_work_orders']} total work orders
+- {work_metrics['active_work_orders']} active
+- {work_metrics['completed_work_orders']} completed
+- {risk_metrics['overdue_work_order_count']} potentially overdue
+
+**Collections**
+- ₹{risk_metrics['outstanding_receivable_value']:,.0f} outstanding across
+  {risk_metrics['outstanding_receivable_count']} work orders
+
+**Attention required**
+The strongest immediately measurable operational risk is the combination
+of overdue work orders and outstanding receivables. Some financial fields
+are incomplete or could not be mapped confidently, so unavailable values
+have not been estimated.
+"""
+
+        else:
+            answer = """
+I can currently answer questions about:
+
+- sales pipeline and deals
+- pipeline stages and sectors
+- work-order execution
+- overdue work orders and operational risk
+- receivables
+- leadership/business summaries
+
+Try: **"Give me a leadership summary"** or
+**"What are our biggest operational risks?"**
+"""
+
+        with st.chat_message("assistant"):
+            st.markdown(answer)
+
+        st.session_state.messages.append(
+            {"role": "assistant", "content": answer}
+        )
+        
+
 main()
