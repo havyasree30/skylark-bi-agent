@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import streamlit as st
 
-from app.data_engine import (
+from data_engine import (
     prepare_dataframe,
     quality_report,
     find_col,
@@ -12,7 +12,7 @@ from app.data_engine import (
     cross_board_metrics,
 )
 
-from app.monday_client import (
+from monday_client import (
     BoardItem,
     BoardMeta,
     MondayAPIError,
@@ -340,6 +340,6 @@ Try: **"Give me a leadership summary"** or
         st.session_state.messages.append(
             {"role": "assistant", "content": answer}
         )
-        
+
 
 main()
