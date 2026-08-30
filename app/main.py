@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import streamlit as st
 
+from data_engine import prepare_dataframe, quality_report
 from monday_client import BoardItem, BoardMeta, MondayAPIError, MondayClient
 
 CACHE_TTL_SECONDS = 300
@@ -42,10 +43,27 @@ def _show_columns(title: str, board: BoardMeta) -> None:
         )
 
 
+def _show_quality_details(title: str, report: dict) -> None:
+    with st.expander(title):
+        missing = report.get("per_column_missing_pct") or {}
+        if not missing:
+            st.caption("No columns were available.")
+            return
+        st.table(
+            [
+                {
+                    "Normalized column": column,
+                    "Missing %": f"{pct}%",
+                }
+                for column, pct in missing.items()
+            ]
+        )
+
+
 def main() -> None:
     st.set_page_config(page_title="Skylark BI Agent", layout="wide")
     st.title("Skylark Business Intelligence Agent")
-    st.caption("monday.com connection test (read-only)")
+    st.caption("monday.com connection and data-quality check (read-only)")
 
     api_token = _read_secret("MONDAY_API_TOKEN")
     deals_board_id = _read_secret("DEALS_BOARD_ID")
@@ -90,6 +108,23 @@ def main() -> None:
 
     _show_columns("Deals columns (detected from monday.com)", deals_board)
     _show_columns("Work Orders columns (detected from monday.com)", work_orders_board)
+
+    deals_df = prepare_dataframe(deals_items)
+    work_orders_df = prepare_dataframe(work_orders_items)
+    deals_quality = quality_report(deals_df)
+    work_orders_quality = quality_report(work_orders_df)
+
+    st.subheader("Cleaned data quality")
+    quality_left, quality_right = st.columns(2)
+    with quality_left:
+        st.metric("Deals cleaned row count", deals_quality["row_count"])
+        st.metric("Deals missing cells", f"{deals_quality['overall_missing_pct']}%")
+    with quality_right:
+        st.metric("Work Orders cleaned row count", work_orders_quality["row_count"])
+        st.metric("Work Orders missing cells", f"{work_orders_quality['overall_missing_pct']}%")
+
+    _show_quality_details("Deals normalized columns", deals_quality)
+    _show_quality_details("Work Orders normalized columns", work_orders_quality)
 
 
 main()
